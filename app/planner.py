@@ -10,12 +10,22 @@
 * 每台服务器至少保留一条线（不允许两路同时拔下）。
 * 移动中的线只允许插入自己的目标插口，或用户指定的那一个空闲中转口。
 * 插入失败按“线仍未接上”处理，调用方携带实际接线重新规划。
+
+临时增容
+--------
+改线被功率上限卡住时，值班员可对一只 PDU 申请临时增容（额外瓦数额度）。
+规划引擎支持：
+* minimum_extra_needed：按实际接线算出完成改线所需的最小临时增量；
+* make_plan(..., extra_limits=...)：把增量临时叠加到指定 PDU 的上限上规划，
+  插口占用、故障标记、其他 PDU 上限等规则完全沿用；
+* 目标接线（终局）必须符合原上限，增容只允许用于改线过程中的临时越限。
 """
 
 from __future__ import annotations
 
+import heapq
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 EPS = 1e-9
@@ -262,6 +272,38 @@ def _state_key(locations: dict[str, str]) -> tuple:
 
 
 # ---------------------------------------------------------------------------
+# 临时增容
+# ---------------------------------------------------------------------------
+
+def effective_spec(spec: ScenarioSpec, extra_limits: Optional[dict[str, float]] = None) -> ScenarioSpec:
+    """把临时增量叠加到 PDU 上限上，返回新的 ScenarioSpec（其余字段共享）。
+
+    入参 spec 始终保留原上限；返回规格仅用于规划过程中的动作合法性判断，
+    终局是否符合原上限由 make_plan 的终局守卫另行校验。
+    """
+    if not extra_limits:
+        return spec
+    for pdu_id in extra_limits:
+        if pdu_id not in spec.pdus:
+            raise ValidationError(f"PDU {pdu_id} 不存在，无法对其增容。")
+    new_pdus = {pdu_id: limit + extra_limits.get(pdu_id, 0.0) for pdu_id, limit in spec.pdus.items()}
+    return replace(spec, pdus=new_pdus)
+
+
+def goal_within_original_limits(spec: ScenarioSpec, blocked: frozenset[str]) -> Optional[list[tuple[str, float]]]:
+    """检查目标接线在原上限下是否合法（含插口故障标记）。
+
+    合法返回 None；不合法返回超载的 (pdu_id, 负载) 列表。目标插口被标记时
+    同样视为终局不可达，直接报错由调用方处理。
+    """
+    for cord in spec.cords:
+        if cord.moving and cord.target in blocked:
+            return [("__blocked__", 0.0)]
+    goal = {c.cord_id: (c.target if c.moving else c.start) for c in spec.cords}
+    return _overloaded_pdus(spec, goal, frozenset())
+
+
+# ---------------------------------------------------------------------------
 # BFS 规划与卡点诊断
 # ---------------------------------------------------------------------------
 
@@ -339,14 +381,30 @@ def _diagnose(spec: ScenarioSpec, start: dict[str, str], explored: set[tuple], b
     return reasons
 
 
-def make_plan(spec: ScenarioSpec, current: dict[str, str], blocked: frozenset[str] = frozenset()):
+def make_plan(
+    spec: ScenarioSpec,
+    current: dict[str, str],
+    blocked: frozenset[str] = frozenset(),
+    extra_limits: Optional[dict[str, float]] = None,
+):
     """从当前实际接线出发做 BFS，返回 (步骤列表, 诊断信息)。
 
     成功时诊断信息为 None；失败时步骤列表为空，诊断信息为中文卡点列表。
+
+    extra_limits: 临时增容 {pdu_id: 额外瓦数}，仅在规划过程中叠加到该 PDU
+    上限上；插口占用、故障标记、其他 PDU 上限规则不变。目标接线仍必须符合
+    原上限，否则即使增容也判无解。
     """
     start = dict(current)
     if _is_goal(spec, start):
         return [], None
+
+    # 终局守卫：增容只服务于过程，目标接线必须在原上限内且不占用故障插口。
+    goal_overloads = goal_within_original_limits(spec, blocked)
+    if goal_overloads:
+        return [], _goal_infeasible_reasons(spec, blocked)
+
+    work_spec = effective_spec(spec, extra_limits)
 
     queue = deque([start])
     parents: dict[tuple, Optional[tuple]] = {_state_key(start): None}
@@ -356,7 +414,7 @@ def make_plan(spec: ScenarioSpec, current: dict[str, str], blocked: frozenset[st
     while queue:
         state = queue.popleft()
         explored_count += 1
-        for action in _legal_actions(spec, state, blocked):
+        for action in _legal_actions(work_spec, state, blocked):
             nxt = _apply(state, action)
             key = _state_key(nxt)
             if key in parents:
@@ -371,16 +429,156 @@ def make_plan(spec: ScenarioSpec, current: dict[str, str], blocked: frozenset[st
                     rev_actions.append(parent_action[k])
                     k = parents[k]  # type: ignore[assignment]
                 actions = list(reversed(rev_actions))
-                steps = _render_steps(spec, start, actions)
+                steps = _render_steps(spec, work_spec, start, actions)
                 return steps, None
             queue.append(nxt)
 
     explored = set(parents.keys())
-    return [], _diagnose(spec, start, explored, blocked) + [f"共探索 {explored_count} 个状态。"]
+    return [], _diagnose(work_spec, start, explored, blocked) + [f"共探索 {explored_count} 个状态。"]
 
 
-def _render_steps(spec: ScenarioSpec, start: dict[str, str], actions: list[dict]) -> list[dict]:
-    """把动作序列渲染为带每步 PDU 负载的步骤。"""
+def _goal_infeasible_reasons(spec: ScenarioSpec, blocked: frozenset[str]) -> list[str]:
+    """目标接线本身不可达时的卡点说明。"""
+    reasons: list[str] = []
+    for cord in spec.cords:
+        if cord.moving and cord.target in blocked:
+            reasons.append(
+                f"目标插口 {cord.target}（属于 {cord.cord_id}）此前插入失败被标记不可用，"
+                "临时增容无法绕过故障标记，需先解除标记。"
+            )
+    goal = {c.cord_id: (c.target if c.moving else c.start) for c in spec.cords}
+    overloads = _overloaded_pdus(spec, goal, frozenset())
+    for pdu_id, load in overloads:
+        reasons.append(
+            f"目标接线完成后 PDU {pdu_id} 负载 {load:g}W 仍超过原上限 "
+            f"{spec.pdus[pdu_id]:g}W；临时增容只允许用于改线过程，终局必须符合原上限。"
+        )
+    if not reasons:
+        reasons.append("目标接线在当前约束下不可达。")
+    return reasons
+
+
+def minimum_extra_needed(
+    spec: ScenarioSpec,
+    current: dict[str, str],
+    blocked: frozenset[str],
+    pdu_id: str,
+    allowance: Optional[float] = None,
+) -> Optional[dict]:
+    """计算对单只 PDU 临时增容时，完成改线所需的最小额外瓦数。
+
+    采用 minimax（Dijkstra 变体）搜索：把该 PDU 的过程上限视为放开，路径代价
+    定义为沿途该 PDU 超出原上限的峰值；其他 PDU 全程仍须满足原上限，插口占用
+    与故障标记规则不变。目标接线必须符合原上限（goal 守卫）。
+
+    返回 None 表示：即使对该 PDU 无限增容也无解（终局超载、故障标记或其他
+    PDU 卡死）。否则返回：
+      {
+        "pdu_id": ...,
+        "extra_w": 最小增量（浮点，未取整）,
+        "peak_load_w": 沿途该 PDU 的峰值负载,
+        "steps": 该增量下的步骤（同时也是动作数最少的方案之一）,
+        "within_allowance": 是否不超过值班员给定额度,
+      }
+    """
+    if pdu_id not in spec.pdus:
+        raise ValidationError(f"PDU {pdu_id} 不存在。")
+    start = dict(current)
+    if _is_goal(spec, start):
+        return {
+            "pdu_id": pdu_id,
+            "extra_w": 0.0,
+            "peak_load_w": pdu_loads(spec, start).get(pdu_id, 0.0),
+            "steps": [],
+            "within_allowance": True,
+        }
+    if goal_within_original_limits(spec, blocked):
+        return None
+
+    # 放开指定 PDU 的过程上限（足够大即可，取全部服务器功率之和再加余量）
+    ceiling = sum(spec.server_power.values()) + spec.pdus[pdu_id] + 1.0
+    relaxed_pdus = dict(spec.pdus)
+    relaxed_pdus[pdu_id] = ceiling
+    relaxed = replace(spec, pdus=relaxed_pdus)
+    original_limit = spec.pdus[pdu_id]
+
+    # 堆元素：(峰值越限, 动作数, 递增序号, 状态)；同峰值时步数少的先出，
+    # 保证在最小增量前提下拿到最短方案。
+    counter = 0
+    heap: list[tuple[float, int, int, dict[str, str]]] = [(0.0, 0, counter, start)]
+    best: dict[tuple, float] = {_state_key(start): 0.0}
+    parents: dict[tuple, Optional[tuple]] = {_state_key(start): None}
+    parent_action: dict[tuple, dict] = {}
+    depth: dict[tuple, int] = {_state_key(start): 0}
+
+    goal_key: Optional[tuple] = None
+    while heap:
+        peak, _d, _c, state = heapq.heappop(heap)
+        key = _state_key(state)
+        if peak > best.get(key, float("inf")) + EPS:
+            continue
+        if _is_goal(spec, state):
+            goal_key = key
+            break
+        for action in _legal_actions(relaxed, state, blocked):
+            nxt = _apply(state, action)
+            nkey = _state_key(nxt)
+            load_on_pdu = pdu_loads(spec, nxt).get(pdu_id, 0.0)
+            edge_extra = max(0.0, load_on_pdu - original_limit)
+            npeak = max(peak, edge_extra)
+            if npeak + EPS < best.get(nkey, float("inf")):
+                best[nkey] = npeak
+                parents[nkey] = key
+                parent_action[nkey] = action
+                depth[nkey] = depth[key] + 1
+                counter += 1
+                heapq.heappush(heap, (npeak, depth[nkey], counter, nxt))
+
+    if goal_key is None:
+        return None
+
+    required = best[goal_key]
+    rev_actions: list[dict] = []
+    k = goal_key
+    while parents[k] is not None:
+        rev_actions.append(parent_action[k])
+        k = parents[k]  # type: ignore[assignment]
+    actions = list(reversed(rev_actions))
+
+    # 用恰好所需的增量构建有效规格，渲染每步负载（该 PDU 有效上限=原上限+增量）
+    extra_limits = {pdu_id: required} if required > EPS else None
+    work_spec = effective_spec(spec, extra_limits)
+    steps = _render_steps(spec, work_spec, start, actions)
+
+    # 峰值负载与增量自洽校验
+    peak_load = max(step["pdu_loads_w"].get(pdu_id, 0.0) for step in steps) if steps else 0.0
+    if allowance is None:
+        within = True
+    else:
+        # 单次 EPS 容差：与动作合法性的容量判定同口径，不额外叠加第二次容差。
+        # 启用时记录的是 required 本身（而非 allowance），因此近边界额度不会
+        # 因浮点表示产生无效计划。
+        within = required <= allowance + EPS
+    return {
+        "pdu_id": pdu_id,
+        "extra_w": required,
+        "peak_load_w": peak_load,
+        "steps": steps,
+        "within_allowance": within,
+    }
+
+
+def _render_steps(
+    spec: ScenarioSpec,
+    work_spec: ScenarioSpec,
+    start: dict[str, str],
+    actions: list[dict],
+) -> list[dict]:
+    """把动作序列渲染为带每步 PDU 负载的步骤。
+
+    spec 为原规格（原上限），work_spec 为叠加临时增容后的有效规格；
+    负载数值与接线无关只取一次，两套上限同时给出以便核对。
+    """
     state = dict(start)
     steps = []
     for index, action in enumerate(actions, start=1):
@@ -401,8 +599,12 @@ def _render_steps(spec: ScenarioSpec, start: dict[str, str], actions: list[dict]
                 "action": action,
                 "description": description,
                 "pdu_loads_w": {pdu: round(w, 6) for pdu, w in loads.items()},
-                "pdu_limits_w": dict(spec.pdus),
+                "pdu_limits_w": dict(work_spec.pdus),
+                "pdu_original_limits_w": dict(spec.pdus),
                 "within_limits": all(
+                    loads[pdu] <= work_spec.pdus[pdu] + EPS for pdu in work_spec.pdus
+                ),
+                "within_original_limits": all(
                     loads[pdu] <= spec.pdus[pdu] + EPS for pdu in spec.pdus
                 ),
                 "cord_load_w": round(cord_contribution(spec, action["cord"], state), 6),
